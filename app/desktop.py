@@ -51,6 +51,13 @@ from app.theme import ACCENT, BORDER, MUTED, SURFACE, TEXT, apply_theme
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def validated_prediction(predict, x, theta):
+    values = np.asarray(predict(x, theta), dtype=float)
+    if values.shape != x.shape or not np.isfinite(values).all():
+        raise ValueError("Predictions must be finite and match x shape.")
+    return values
+
+
 class MetropolisHastingsSettings(QWidget):
     def __init__(self):
         super().__init__()
@@ -95,6 +102,22 @@ class MainWindow(QMainWindow):
         super().__init__()
         validate_model(model)
         self.model = model
+        self.fit_data = None
+        if callable(getattr(model, "predict", None)) and hasattr(model, "data"):
+            try:
+                data = np.asarray(model.data, dtype=float)
+                if (
+                    data.ndim != 2
+                    or data.shape[1] != 2
+                    or not len(data)
+                    or not np.isfinite(data).all()
+                ):
+                    raise ValueError
+                self.fit_data = data.copy()
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "Model data must contain finite x and y columns."
+                ) from exc
         self.worker: SamplingRunner | None = None
         self.history = None
         self.pending = None
@@ -107,6 +130,7 @@ class MainWindow(QMainWindow):
         self.prediction = None
         self.prediction_request = None
         self.prediction_version = 0
+        self.prediction_generation = 0
         self.setWindowTitle("MCMC")
         self.resize(1220, 900)
         self.setMinimumSize(980, 740)
@@ -217,17 +241,15 @@ class MainWindow(QMainWindow):
         plots_layout.setContentsMargins(6, 0, 0, 0)
         plots_layout.setSpacing(18)
         self.fit_curve = None
-        if callable(getattr(self.model, "predict", None)) and hasattr(
-            self.model, "data"
-        ):
+        if self.fit_data is not None:
             self.fit_plot = self._plot("Fit", "x", "y")
             self.fit_plot.setMinimumHeight(200)
             self.fit_plot.addLegend(
                 offset=(16, 12), labelTextColor=MUTED, labelTextSize="11px"
             )
             self.fit_plot.plot(
-                self.model.data[:, 0],
-                self.model.data[:, 1],
+                self.fit_data[:, 0],
+                self.fit_data[:, 1],
                 pen=None,
                 symbol="o",
                 symbolSize=4,
@@ -236,7 +258,7 @@ class MainWindow(QMainWindow):
                 name="Data",
             )
             self.fit_x = np.linspace(
-                self.model.data[:, 0].min(), self.model.data[:, 0].max(), 200
+                self.fit_data[:, 0].min(), self.fit_data[:, 0].max(), 200
             )
             self.fit_curve = self.fit_plot.plot(
                 pen=pg.mkPen(self.accent, width=2), name="Current sample"
@@ -404,6 +426,7 @@ class MainWindow(QMainWindow):
 
     def reset_samples(self):
         self.prediction_version += 1
+        self.prediction_generation += 1
         self.prediction_request = None
         if (self.worker and not self.worker.stop()) or self.prediction is not None:
             self.pending = "reset"
@@ -512,7 +535,11 @@ class MainWindow(QMainWindow):
         theta = self.history.draws[count - 1] if count else self._initial_values()
         if self.fit_curve is not None and not self.pending:
             self.prediction_version += 1
-            self.prediction_request = (self.prediction_version, theta.copy())
+            self.prediction_request = (
+                self.prediction_version,
+                self.prediction_generation,
+                theta.copy(),
+            )
             self._start_prediction()
         draws = (
             self.history.draws[:count]
@@ -571,29 +598,38 @@ class MainWindow(QMainWindow):
 
     def _start_prediction(self):
         if self.prediction is None and self.prediction_request is not None:
-            version, theta = self.prediction_request
+            version, generation, theta = self.prediction_request
             self.prediction_request = None
             self.prediction = (
                 version,
+                generation,
                 self.prediction_executor.submit(
-                    self.model.predict, self.fit_x.copy(), theta
+                    validated_prediction, self.model.predict, self.fit_x.copy(), theta
                 ),
             )
 
     def _poll_prediction(self):
-        if self.prediction is None or not self.prediction[1].done():
+        if self.prediction is None or not self.prediction[2].done():
             return
-        version, future = self.prediction
+        version, generation, future = self.prediction
         self.prediction = None
+        current = (
+            generation == self.prediction_generation
+            and not self.pending
+            and (
+                version == self.prediction_version
+                or (self.worker is not None and self.worker.poll().state == "running")
+            )
+        )
         try:
             predicted = future.result()
-            if version == self.prediction_version and not self.pending:
+            if current:
                 self.fit_curve.setData(self.fit_x, predicted)
                 if self.prediction_error:
                     self.statusBar().showMessage(self.last_state.capitalize() + ".")
                 self.prediction_error = ""
         except Exception as exc:
-            if version == self.prediction_version and not self.pending:
+            if current:
                 self.fit_curve.clear()
                 self.prediction_error = f"Model prediction error: {exc}"
                 self.statusBar().showMessage(self.prediction_error)
@@ -625,6 +661,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.prediction_version += 1
+        self.prediction_generation += 1
         self.prediction_request = None
         if (self.worker and not self.worker.stop()) or self.prediction is not None:
             self.pending = "close"
@@ -655,6 +692,9 @@ def main(argv=None):
     except Exception as exc:
         parser.error(str(exc))
     application = QApplication.instance() or QApplication(sys.argv[:1])
-    window = MainWindow(model)
+    try:
+        window = MainWindow(model)
+    except (TypeError, ValueError) as exc:
+        parser.error(str(exc))
     window.show()
     return application.exec()

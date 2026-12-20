@@ -1,6 +1,8 @@
+import time
 from threading import Event, current_thread, main_thread
 
 import numpy as np
+import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QFileDialog
 
@@ -269,3 +271,59 @@ def test_initial_density_error_is_visible(qtbot):
     assert "initial density failed" in window.statusBar().currentMessage()
     qtbot.mouseClick(window.reset_button, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: window.configuration.isEnabled(), timeout=10000)
+
+
+@pytest.mark.parametrize("data", [[], [[1]], [[1, float("nan")]]])
+def test_invalid_custom_fit_data_is_rejected(qtbot, data):
+    class InvalidData(Target):
+        def predict(self, x, theta):
+            return x
+
+    model = InvalidData()
+    model.data = data
+    with pytest.raises(ValueError, match="finite x and y"):
+        MainWindow(model)
+
+
+@pytest.mark.parametrize(
+    "result", [lambda x: x[:-1], lambda x: np.full_like(x, np.nan)]
+)
+def test_invalid_custom_predictions_are_reported(qtbot, result):
+    class InvalidPrediction(Target):
+        data = np.array([[0.0, 0.0], [1.0, 1.0]])
+
+        def predict(self, x, theta):
+            return result(x)
+
+    window = MainWindow(InvalidPrediction())
+    qtbot.addWidget(window)
+    window.show()
+    qtbot.waitUntil(
+        lambda: "Predictions must be finite" in window.statusBar().currentMessage(),
+        timeout=10000,
+    )
+    window.close()
+
+
+def test_slow_predictions_update_while_sampling(qtbot):
+    class SlowFit(Target):
+        data = np.array([[0.0, 0.0], [1.0, 1.0]])
+
+        def log_density(self, theta):
+            time.sleep(0.001)
+            return -(theta[0] ** 2)
+
+        def predict(self, x, theta):
+            time.sleep(0.2)
+            return x + theta[0]
+
+    window = MainWindow(SlowFit())
+    qtbot.addWidget(window)
+    window.show()
+    window.samples.setValue(5000)
+    qtbot.mouseClick(window.run_button, Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: window.position.maximum() >= 128, timeout=10000)
+    qtbot.waitUntil(lambda: window.fit_curve.getData()[0] is not None, timeout=10000)
+    assert window.run_state.text() == "Running"
+    window.close()
+    qtbot.waitUntil(lambda: not window.isVisible(), timeout=10000)
