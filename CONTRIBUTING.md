@@ -30,7 +30,7 @@ python -m ruff check .
 python -m tox
 ```
 
-The offscreen Qt setting allows desktop tests to run without a display. Tox runs tests for Python 3.10 and 3.11 and a Ruff lint environment; install both interpreters to run the full matrix. See [tox.ini](tox.ini) for its environment definitions. Add focused tests for behavior changes, including failure cases where relevant. For UI changes, run the app and check the affected workflow visually as well as running tests.
+The offscreen Qt setting allows desktop tests to run without a display. Tox runs tests for Python 3.10 and 3.11 and a Ruff lint environment; install both interpreters to run the full matrix. See [tox.ini](tox.ini) for its environment definitions. Add focused tests for behavior changes, including failure cases where relevant. For UI changes, run the app and check the affected workflow in the actual Qt window at both normal and supported minimum sizes, and have a person review its appearance before accepting the design.
 
 Keep implementations simple and readable. Put imports at module scope; use a local import only when technically necessary and explain why.
 
