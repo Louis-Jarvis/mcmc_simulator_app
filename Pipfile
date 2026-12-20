@@ -5,19 +5,16 @@ verify_ssl = true
 
 [dev-packages]
 pytest = "*"
+pytest-qt = "*"
 hypothesis = "*"
 ruff = "*"
 tox = "*"
 
 [packages]
-streamlit = "*"
 numpy = "*"
-pandas = "*"
-polars = "*"
 scipy = "*"
-altair = "*"
-matplotlib = "*"
-seaborn = "*"
+PySide6 = "*"
+pyqtgraph = "*"
 
 [requires]
 python_version = "3.10"
