@@ -1,7 +1,6 @@
 """Headless sampling execution and completed history."""
 
 from dataclasses import dataclass
-from queue import Empty, Full, Queue
 from threading import Condition, Thread
 
 import numpy as np
@@ -56,7 +55,6 @@ class SamplingRunner:
         self.warmup = warmup
         self.batch_size = batch_size
         self._condition = Condition()
-        self._updates = Queue(maxsize=1)
         self._batches = []
         self._count = 0
         self._state = "ready"
@@ -84,6 +82,10 @@ class SamplingRunner:
 
     def step(self):
         with self._condition:
+            if self._state == "ready":
+                self._state = "paused"
+                self._thread = Thread(target=self._work, daemon=False)
+                self._thread.start()
             if self._state != "paused":
                 raise RuntimeError("Step requires a settled pause.")
             if self._count + self._steps + self._inflight >= self.samples:
@@ -117,11 +119,6 @@ class SamplingRunner:
         return True
 
     def poll(self):
-        while True:
-            try:
-                self._updates.get_nowait()
-            except Empty:
-                break
         with self._condition:
             state = self._state
             if state == "paused" and (self._steps or self._inflight):
@@ -139,21 +136,28 @@ class SamplingRunner:
             ):
                 raise ValueError("Prefix must select completed draws.")
             batches = tuple(self._batches)
-        if batches:
-            draws = np.concatenate([batch.draws for batch in batches])[:prefix]
-            names = set().union(*(batch.statistics for batch in batches))
-            statistics = {}
-            for name in names:
-                parts = [
-                    np.ma.array(batch.statistics[name])
-                    if name in batch.statistics
-                    else np.ma.masked_all(len(batch.draws))
-                    for batch in batches
-                ]
-                statistics[name] = np.ma.concatenate(parts)[:prefix]
+        names = set().union(*(batch.statistics for batch in batches))
+        selected = []
+        remaining = prefix
+        for batch in batches:
+            if not remaining:
+                break
+            count = min(remaining, len(batch.draws))
+            selected.append((batch, count))
+            remaining -= count
+        if selected:
+            draws = np.concatenate([batch.draws[:count] for batch, count in selected])
         else:
             draws = np.empty((0, self.parameters))
-            statistics = {}
+        statistics = {}
+        for name in names:
+            parts = [
+                np.ma.array(batch.statistics[name][:count])
+                if name in batch.statistics
+                else np.ma.masked_all(count)
+                for batch, count in selected
+            ]
+            statistics[name] = np.ma.concatenate(parts) if parts else np.ma.array([])
         return History(draws, statistics, np.arange(prefix) < self.warmup)
 
     def _work(self):
@@ -194,7 +198,3 @@ class SamplingRunner:
                     self._error = f"{type(exc).__name__}: {exc}"
                     self._state = "error"
                 return
-            try:
-                self._updates.put_nowait(batch)
-            except Full:
-                pass

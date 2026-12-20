@@ -99,7 +99,7 @@ def test_invalid_batch_and_callback_error_are_visible():
     assert len(runner.history().draws) == 0
 
 
-def test_stop_does_not_wait_for_polling_a_full_notification_queue():
+def test_stop_does_not_require_polling_between_batches():
     runner = SamplingRunner(
         CountingSampler(), 1, samples=100000, warmup=0, batch_size=1
     )
@@ -144,3 +144,62 @@ def test_optional_statistics_and_replay_remain_aligned():
         history.statistics["accepted"].mask, [False, False, True, True]
     )
     np.testing.assert_array_equal(runner.history(1).statistics["accepted"], [1])
+
+
+def test_step_starts_ready_runner_and_advances_once():
+    runner = SamplingRunner(CountingSampler(), 1, samples=3, warmup=0)
+    runner.step()
+    wait_for(runner, "paused")
+    assert runner.poll().completed == 1
+    np.testing.assert_array_equal(runner.history().draws[:, 0], [1])
+    runner.run()
+    wait_for(runner, "done")
+
+
+def test_short_replay_does_not_retain_full_history_allocation():
+    runner = SamplingRunner(
+        CountingSampler(), 1, samples=1000, warmup=0, batch_size=500
+    )
+    runner.run()
+    wait_for(runner, "done")
+    draws = runner.history(1).draws
+    assert draws.nbytes == 8
+    assert draws.base is None or draws.base.nbytes <= draws.nbytes
+
+
+def test_seeded_sampler_matches_after_pause_step_and_resume():
+    class Normal:
+        name = "normal"
+        parameters = (Parameter("x", 0),)
+
+        def log_density(self, x):
+            return -0.5 * x[0] ** 2
+
+    entered, release = Event(), Event()
+    model = Normal()
+    reference = SamplingRunner(MetropolisHastings(model, [0], seed=19), 1, 37, 5, 8)
+
+    class GatedSampler:
+        def __init__(self):
+            self.sampler = MetropolisHastings(model, [0], seed=19)
+
+        def advance(self, count):
+            entered.set()
+            assert release.wait(3)
+            return self.sampler.advance(count)
+
+    runner = SamplingRunner(GatedSampler(), 1, 37, 5, 8)
+    reference.run()
+    runner.run()
+    assert entered.wait(3)
+    runner.pause()
+    release.set()
+    wait_for(runner, "paused")
+    runner.step()
+    runner.step()
+    wait_for(runner, "paused")
+    assert runner.poll().completed == 10
+    runner.run()
+    wait_for(runner, "done")
+    wait_for(reference, "done")
+    np.testing.assert_array_equal(runner.history().draws, reference.history().draws)
