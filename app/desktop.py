@@ -4,6 +4,7 @@ import argparse
 import csv
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -70,7 +71,19 @@ class MetropolisHastingsSettings(QWidget):
         layout.addRow("Proposal scale", self.scale)
 
     def make_sampler(self, model: Model, initial, seed: int) -> Sampler:
-        return MetropolisHastings(model, initial, seed, self.scale.value())
+        scale = self.scale.value()
+        return DeferredSampler(lambda: MetropolisHastings(model, initial, seed, scale))
+
+
+class DeferredSampler:
+    def __init__(self, factory):
+        self.factory = factory
+        self.sampler = None
+
+    def advance(self, count):
+        if self.sampler is None:
+            self.sampler = self.factory()
+        return self.sampler.advance(count)
 
 
 # Add a sampler and its settings widget here. Neither plots nor the runner change.
@@ -89,6 +102,11 @@ class MainWindow(QMainWindow):
         self.last_render = 0.0
         self.running = False
         self.error = ""
+        self.prediction_error = ""
+        self.prediction_executor = ThreadPoolExecutor(max_workers=1)
+        self.prediction = None
+        self.prediction_request = None
+        self.prediction_version = 0
         self.setWindowTitle("MCMC")
         self.resize(1220, 900)
         self.setMinimumSize(980, 740)
@@ -385,7 +403,9 @@ class MainWindow(QMainWindow):
             self.drain_batches()
 
     def reset_samples(self):
-        if self.worker and not self.worker.stop():
+        self.prediction_version += 1
+        self.prediction_request = None
+        if (self.worker and not self.worker.stop()) or self.prediction is not None:
             self.pending = "reset"
             self.statusBar().showMessage("Waiting for the current model evaluation…")
             self._update_controls()
@@ -396,6 +416,7 @@ class MainWindow(QMainWindow):
         self.worker = None
         self.history = None
         self.pending = None
+        self.prediction_error = ""
         self.configuration.setEnabled(True)
         self.position.setRange(0, 0)
         self.last_state = "ready"
@@ -404,15 +425,24 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Ready. Warmup is excluded from summaries.")
 
     def drain_batches(self):
+        self._poll_prediction()
+        if self.pending:
+            stopped = self.worker is None or self.worker.poll().state in (
+                "stopped",
+                "done",
+                "error",
+            )
+            if stopped and self.prediction is None:
+                action = self.pending
+                if action == "close":
+                    self.pending = None
+                    self.close()
+                else:
+                    self._finish_reset()
+            return
         if self.worker is None:
             return
         status = self.worker.poll()
-        if self.pending and status.state in ("stopped", "done", "error"):
-            action = self.pending
-            self._finish_reset()
-            if action == "close":
-                self.close()
-            return
         old_count = self.position.maximum()
         if status.completed != old_count:
             follow = self.position.value() == old_count
@@ -438,6 +468,8 @@ class MainWindow(QMainWindow):
             self.render()
         if status.error:
             self.statusBar().showMessage(f"Stopped: {status.error}")
+        elif self.prediction_error:
+            self.statusBar().showMessage(self.prediction_error)
         elif status.state != self.last_state:
             self.statusBar().showMessage(status.state.capitalize() + ".")
         self.last_state = status.state
@@ -478,9 +510,10 @@ class MainWindow(QMainWindow):
     def _render_plots(self):
         count = self.position.value() if self.history is not None else 0
         theta = self.history.draws[count - 1] if count else self._initial_values()
-        if self.fit_curve is not None:
-            predicted = self.model.predict(self.fit_x, theta)
-            self.fit_curve.setData(self.fit_x, predicted)
+        if self.fit_curve is not None and not self.pending:
+            self.prediction_version += 1
+            self.prediction_request = (self.prediction_version, theta.copy())
+            self._start_prediction()
         draws = (
             self.history.draws[:count]
             if self.history is not None
@@ -536,6 +569,37 @@ class MainWindow(QMainWindow):
             f"{count:,} / {available:,} samples · {len(posterior):,} after warmup"
         )
 
+    def _start_prediction(self):
+        if self.prediction is None and self.prediction_request is not None:
+            version, theta = self.prediction_request
+            self.prediction_request = None
+            self.prediction = (
+                version,
+                self.prediction_executor.submit(
+                    self.model.predict, self.fit_x.copy(), theta
+                ),
+            )
+
+    def _poll_prediction(self):
+        if self.prediction is None or not self.prediction[1].done():
+            return
+        version, future = self.prediction
+        self.prediction = None
+        try:
+            predicted = future.result()
+            if version == self.prediction_version and not self.pending:
+                self.fit_curve.setData(self.fit_x, predicted)
+                if self.prediction_error:
+                    self.statusBar().showMessage(self.last_state.capitalize() + ".")
+                self.prediction_error = ""
+        except Exception as exc:
+            if version == self.prediction_version and not self.pending:
+                self.fit_curve.clear()
+                self.prediction_error = f"Model prediction error: {exc}"
+                self.statusBar().showMessage(self.prediction_error)
+        if not self.pending:
+            self._start_prediction()
+
     def export_samples(self):
         if self.worker is None:
             return
@@ -560,13 +624,16 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Could not save", str(exc))
 
     def closeEvent(self, event):
-        if self.worker and not self.worker.stop():
+        self.prediction_version += 1
+        self.prediction_request = None
+        if (self.worker and not self.worker.stop()) or self.prediction is not None:
             self.pending = "close"
             self.statusBar().showMessage("Waiting for the current model evaluation…")
             self._update_controls()
             event.ignore()
             return
         self.timer.stop()
+        self.prediction_executor.shutdown(wait=False)
         event.accept()
 
 
