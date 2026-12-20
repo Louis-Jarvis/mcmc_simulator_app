@@ -154,3 +154,22 @@ def test_bad_metadata_and_predictions_fail():
             np.array([[1.0, 2.0]]),
             lambda theta: 0,
         )
+
+
+def test_load_model_supports_dataclass_with_postponed_annotations(tmp_path):
+    path = tmp_path / "model.py"
+    path.write_text(
+        "from __future__ import annotations\n"
+        "from dataclasses import dataclass\n"
+        "from app.models import Parameter\n"
+        "@dataclass\n"
+        "class LocalModel:\n"
+        "    name: str = 'Local'\n"
+        "    parameters = (Parameter('x', 0),)\n"
+        "    def log_density(self, theta):\n"
+        "        return -theta[0] ** 2\n"
+        "model = LocalModel()\n"
+    )
+    model = load_model(path)
+    assert model.name == "Local"
+    assert model.log_density([2]) == -4

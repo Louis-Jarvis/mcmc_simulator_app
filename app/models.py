@@ -1,6 +1,7 @@
 """Small model contracts and a Gaussian regression wrapper."""
 
 import importlib.util
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -142,9 +143,18 @@ def load_model(path: Path) -> Model:
     if spec is None or spec.loader is None:
         raise ValueError("Cannot load model file.")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    model = module.model
-    validate_model(model)
+    previous = sys.modules.get(spec.name)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+        model = module.model
+        validate_model(model)
+    except BaseException:
+        if previous is None:
+            sys.modules.pop(spec.name, None)
+        else:
+            sys.modules[spec.name] = previous
+        raise
     return model
 
 
